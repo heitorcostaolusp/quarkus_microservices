@@ -1,0 +1,86 @@
+#Pipeline para build e deploy no K8S (Kubernetes)
+
+trigger: 
+- manual
+
+resources:
+  repositories:
+  - repository: config_repo
+    type: git
+    ref: master
+    name: 'DGT.AAP/_git/APM.Java.Quarkus.CONFIG'
+
+variables:
+  BUILD_NUMBER: $(Build.BuildNumber)
+
+stages:
+- stage: build_publish
+  displayName: 'Build & publish docker image'
+  pool:
+    name: RHEL Docker
+  jobs:
+  - template: build-quarkus-template.yml  
+    parameters:
+      REGISTRY_SERVICE_CONNECTION: $(REGISTRY_SERVICE_CONNECTION)
+      REGISTRY_IMAGE_NAME: $(REGISTRY_IMAGE_NAME)
+
+- stage: deploy_des
+  displayName: Deploy Desenvolvimento Kubernetes
+  dependsOn: build_publish
+  pool:
+    name: PROCERGS
+  jobs:
+    - job: jobGitopsDes
+      displayName: 'Gitops Des'
+      variables:
+        VERSION_POM: $[stageDependencies.build_publish.jobBuild.outputs['step_version.VERSION_POM']]
+        VERSION: $[coalesce(variables.VERSION_POM, variables.BUILD_NUMBER)] #retorna a variável VERSION_POM se existir, senão retorna o BUILD_NUMBER
+      steps:
+      - template: gitops-k8s-template.yml
+        parameters:
+          TARGET_ENV: des
+          PROJECT: $(PROJECT)
+          VERSION: $(VERSION)
+    - deployment:
+      displayName: 'Deploy Des'
+      environment: APM-DES
+      dependsOn: jobGitOpsDes
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - template: deploy-k8s-template.yml
+              parameters:
+                ENVIRONMENT: des
+                PROJECT: $(PROJECT)
+                APP_NAME: $(APP_NAME)
+                KUBERNETES_SERVICE_CONNECTION: $(PROJECT)-des
+
+- stage: deploy_hml
+  displayName: Deploy Homologação Kubernetes
+  dependsOn: deploy_des
+  pool:
+    name: PROCERGS
+  jobs:
+    - job: jobGitopsHml
+      displayName: 'Gitops Hml'
+      steps:
+      - template: gitops-k8s-template.yml
+        parameters:
+          SOURCE_ENV: des
+          TARGET_ENV: hml
+          PROJECT: $(PROJECT)
+    - deployment:
+      displayName: 'Deploy Hml'
+      environment: APM-HML
+      dependsOn: jobGitopsHml
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - template: deploy-k8s-template.yml
+              parameters:
+                ENVIRONMENT: hml
+                PROJECT: $(PROJECT)
+                APP_NAME: $(APP_NAME)
+                KUBERNETES_SERVICE_CONNECTION: $(PROJECT)-hml

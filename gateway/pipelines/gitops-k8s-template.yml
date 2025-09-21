@@ -1,0 +1,82 @@
+# Template para atualização de repo para gitops
+
+parameters:
+- name: SOURCE_ENV
+  type: string
+  default: ''
+- name: TARGET_ENV
+  type: string
+- name: VERSION
+  type: string
+  default: '' 
+- name: PROJECT
+  type: string
+- name: FOLDER_APP_NAME
+  type: string
+  default: 'application'
+
+steps:
+- checkout: config_repo
+  persistCredentials: 'true'
+  clean: true
+
+- script: |
+    git pull origin HEAD
+  displayName: Atualiza repo config para último commit
+
+# consistência de parâmetros
+- ${{ if and(eq(parameters.SOURCE_ENV,''),eq(parameters.VERSION,'')) }}:
+  - script: |
+      echo "##vso[task.logissue type=error]Informe um dos parâmetros: SOURCE_ENV ou VERSION"
+      exit 1
+
+- ${{ if and(ne(parameters.SOURCE_ENV,''),ne(parameters.VERSION,'')) }}:
+  - script: |
+      echo "##vso[task.logissue type=error]Informe somente um dos parâmetros: SOURCE_ENV ou VERSION "
+      exit 1
+
+- task: Bash@3
+  displayName: 'Atualiza a tag com versão no kustomization.yaml'
+  condition: ${{ ne(parameters.VERSION,'') }}
+  inputs:
+    targetType: 'inline'
+    script: |
+      VERS="'${{ parameters.VERSION }}'"
+      echo "Versão informada: $VERS"
+      ls -ll
+      FILE_PATH="apps/${{ parameters.FOLDER_APP_NAME }}/environments/${{ parameters.TARGET_ENV }}/kustomization.yaml"
+      echo "Arquivo atualizado: $FILE_PATH"
+      sed -i 's/newTag: .*/newTag: '"$VERS"'/' "$FILE_PATH"
+      cat $FILE_PATH
+      echo "##vso[task.setvariable variable=KUSTOMIZATION_PATH]$FILE_PATH"
+
+
+- task: Bash@3
+  displayName: 'Atualiza ambiente de destino com versão do ambiente origem'
+  condition: ${{ ne(parameters.SOURCE_ENV,'') }}
+  inputs:
+    targetType: 'inline'
+    script: |
+      ls -ll
+      cp apps/${{ parameters.FOLDER_APP_NAME }}/environments/${{ parameters.SOURCE_ENV }}/kustomization.yaml apps/${{ parameters.FOLDER_APP_NAME }}/environments/${{ parameters.TARGET_ENV }}/kustomization.yaml
+      FILE_PATH="apps/${{ parameters.FOLDER_APP_NAME }}/environments/${{ parameters.TARGET_ENV }}/kustomization.yaml"
+      echo "Arquivo atualizado: $FILE_PATH"
+      cat $FILE_PATH
+      echo "##vso[task.setvariable variable=KUSTOMIZATION_PATH]$FILE_PATH"
+
+- task: Bash@3
+  displayName: 'Atualiza configurações no Git'
+  inputs:
+    targetType: 'inline'
+    script: |
+      # Configurações do Git
+      git config user.name "pipeline"
+      git config user.email "pipeline@procergs.rs.gov.br"
+  
+      # Adiciona e realiza commit
+      git add "$(KUSTOMIZATION_PATH)"
+      git commit -m "chore: Atualiza tag ${{ parameters.VERSION }} no kustomization.yaml [skip ci]"
+      git remote -v  # Mostra a URL configurada para o remote "origin"
+      git status     # Exibe alterações pendentes
+      git log --oneline -n 3  # Mostra os últimos commits      
+      git push origin HEAD:master

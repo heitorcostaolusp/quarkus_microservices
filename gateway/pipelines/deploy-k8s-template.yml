@@ -1,0 +1,117 @@
+# Template para deploy no kubernetes
+# Sistema: Sys
+# Aplicação: Aplc
+
+parameters:
+- name: ENVIRONMENT
+  type: string
+- name: PROJECT
+  type: string
+- name: APP_NAME
+  type: string  
+- name: KUBERNETES_SERVICE_CONNECTION
+  type: string
+- name: FOLDER_APP_NAME
+  type: string
+  default: 'application'
+
+
+steps:
+- checkout: config_repo
+  persistCredentials: 'true'
+  clean: true
+
+- script: |
+    git pull origin HEAD
+  displayName: Atualiza repo config para último commit
+
+- task: KubectlInstaller@0
+  displayName: 'instala kubectl'
+
+- task: Kubernetes@1
+  displayName: 'Sincroniza kubernetes com repositório gitops'
+  inputs:
+    connectionType: 'Kubernetes Service Connection'
+    kubernetesServiceEndpoint: '${{ parameters.KUBERNETES_SERVICE_CONNECTION }}'
+    namespace: '${{parameters.PROJECT}}-${{parameters.ENVIRONMENT}}'
+    command: 'apply'
+    arguments: '-k ./apps/${{parameters.FOLDER_APP_NAME}}/environments/${{parameters.ENVIRONMENT}} --validate=false'
+
+- task: Kubernetes@1
+  displayName: 'Kubernetes Login'
+  inputs:
+    connectionType: 'Kubernetes Service Connection'
+    kubernetesServiceEndpoint: '${{ parameters.KUBERNETES_SERVICE_CONNECTION }}'
+    namespace: '${{parameters.PROJECT}}-${{parameters.ENVIRONMENT}}'
+    command: 'login'
+    
+- task: Bash@3
+  displayName: 'Monitora e reverte deploy (se necessário)'
+  inputs:
+    targetType: 'inline'
+    script: |
+      
+      # Kubeconfig: Testa se o caminho para o kubeconfig está no padrão windows
+      if [[ "$(KUBECONFIG)" =~ [:\\] ]]; then
+        echo "KUBECONFIG original: $(KUBECONFIG)"
+        kubecfg=$(echo "/mnt/$(KUBECONFIG)" | sed 's/D:/d/g; s/\\/\//g')
+        echo "KUBECONFIG modificado para: $kubecfg"
+        export KUBECONFIG=$kubecfg
+      fi
+
+      # Configurações
+      NAMESPACE="${{ parameters.PROJECT }}-${{ parameters.ENVIRONMENT }}"
+      DEPLOYMENT="${{ parameters.APP_NAME }}"
+      TIMEOUT_SEC=300  # Tempo máximo em segundos
+      startTime=$(date +%s)
+
+      # Loop de monitoramento
+      while true; do
+        currentTime=$(date +%s)
+        elapsedTime=$((currentTime - startTime))
+
+        # Verifica timeout
+        if [ $elapsedTime -gt $TIMEOUT_SEC ]; then
+          echo "##vso[task.logissue type=error]Timeout atingido ($TIMEOUT_SEC segundos)"
+          kubectl rollout undo "deploy/$DEPLOYMENT" -n "$NAMESPACE"
+          exit 1
+        fi
+
+        # Obtém status dos pods
+        pods=$(kubectl get pods -n "$NAMESPACE" -l "app=$DEPLOYMENT" -o json)
+        
+        # Captura os estados dos containers
+        podStatus=$(echo "$pods" | jq -r '.items[].status.containerStatuses[]?.state.waiting?.reason' | tr '\n' ' ')
+        runningPods=$(echo "$pods" | jq -r '.items[] | select(.status.phase == "Running")' | jq -s length)
+        totalPods=$(echo "$pods" | jq -r '.items | length')
+
+        echo "Pod status: $podStatus"
+        echo "Running pods: $runningPods"
+        echo "Total pods: $totalPods"
+
+        # Verifica erros de ImagePull
+        if [[ "$podStatus" =~ "ImagePullBackOff" || "$podStatus" =~ "ErrImagePull" ]]; then
+          echo "##vso[task.logissue type=error]Erro de pull de imagem detectado! Pode ser alguma vulnerabilidade no repositório de imagem"
+          kubectl rollout undo "deploy/$DEPLOYMENT" -n "$NAMESPACE"
+          exit 1
+        fi
+
+        # Verifica CrashLoopBackOff
+        if [[ "$podStatus" =~ "CrashLoopBackOff" ]]; then
+          echo "##vso[task.logissue type=error]Pod em CrashLoopBackOff!"
+          kubectl rollout undo "deploy/$DEPLOYMENT" -n "$NAMESPACE"
+          exit 1
+        fi
+
+        # Verifica se TODOS os pods estão rodando
+        if [ "$runningPods" -eq "$totalPods" ]; then
+          # Faz um rollout e espera mais 5 minutos para ter certeza
+          echo "Aguarda um RollOut de 5 minutos"
+          kubectl rollout restart "deploy/$DEPLOYMENT" -n "$NAMESPACE"
+          kubectl rollout status "deploy/$DEPLOYMENT" -n "$NAMESPACE" --timeout=300s
+          echo "✅ Todos os pods estão rodando! Rollout bem-sucedido."
+          exit 0
+        fi
+
+        sleep 5  # Aguarda 5 segundos entre verificações
+      done
